@@ -208,15 +208,15 @@ class DesktopLayoutTests(unittest.TestCase):
         self.assertEqual(a.music_format.get(), 'FLAC')
         self.assertEqual(len(saved), 3)
 
-    def test_delayed_progress_does_not_overwrite_final_status(self):
+    def test_explicit_status_releases_delayed_progress(self):
         a = self.app
-        a._progress_last_update = time.monotonic()      # force a delayed flush
+        a._progress_last_update = time.monotonic()   # force a delayed flush
         a._thread_progress('stale progress', 40)
-        self.pump()
-        self.assertIsNotNone(a._progress_timer_id)      # a pending timer exists
-        a._set_status('final status', 100)
-        self.assertIsNone(a._progress_timer_id)
-        a._thread_progress('fresh progress', 55)        # flag must not stay set
+        self.root.update()                            # run the scheduled tick
+        a._set_status('final status', 100)            # cancels timer, bumps epoch
+        self.assertFalse(a._progress_update_scheduled)
+        a._thread_progress('fresh progress', 55)      # must not stay frozen
+        self.assertTrue(a._progress_update_scheduled)
         for _ in range(6):
             self.pump()
             time.sleep(0.05)
