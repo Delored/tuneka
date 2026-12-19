@@ -19,6 +19,7 @@ from app import (  # noqa: E402
     safe_foldername,
     split_video,
     timestamp,
+    unique_path,
     valid_youtube_url,
     youtube_video_url_from_entry,
 )
@@ -79,8 +80,35 @@ class FilenameAndTimeTests(unittest.TestCase):
         self.assertEqual(safe_foldername("A/B:C?"), "A B C")
         self.assertEqual(safe_foldername("CON"), "_CON")
 
+    def test_filename_prefixes_windows_reserved_names(self):
+        self.assertEqual(safe_filename("CON"), "_CON")
+        self.assertEqual(safe_filename("CON.txt"), "_CON.txt")
+        self.assertEqual(safe_filename("lpt9"), "_lpt9")
+        self.assertEqual(safe_filename("NUL"), "_NUL")
+
     def test_timestamp_formats_hours_minutes_seconds_and_milliseconds(self):
         self.assertEqual(timestamp(3661.234), "01:01:01.234")
+
+
+class UniquePathTests(unittest.TestCase):
+    def test_duplicate_paths_are_numbered_and_keep_the_extension(self):
+        target = Path("Mix") / "Track.mp3"
+        taken = set()
+        paths = [unique_path(target, taken) for _ in range(3)]
+        self.assertEqual(paths, [
+            target,
+            target.with_name("Track (2).mp3"),
+            target.with_name("Track (3).mp3"),
+        ])
+        self.assertEqual(len(set(paths)), 3)
+        self.assertEqual({path.suffix for path in paths}, {".mp3"})
+
+    def test_case_only_differences_are_treated_as_duplicates(self):
+        taken = set()
+        first = unique_path(Path("Mix") / "Track.mp3", taken)
+        second = unique_path(Path("Mix") / "track.mp3", taken)
+        self.assertEqual(first.name, "Track.mp3")
+        self.assertEqual(second.name, "track (2).mp3")
 
 
 class ErrorLocalizationTests(unittest.TestCase):
@@ -230,6 +258,26 @@ class PreferencePersistenceTests(unittest.TestCase):
             )
             preferences = TunekaApp._load_preferences()
         self.assertEqual(preferences["default_playlist_output"], "music")
+
+    def test_invalid_video_preferences_fall_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as folder, patch("app.SETTINGS_PATH", Path(folder) / "settings.json"):
+            Path(folder, "settings.json").write_text(
+                json.dumps({"default_video_format": "avi", "default_video_resolution": "8k"}),
+                encoding="utf-8",
+            )
+            preferences = TunekaApp._load_preferences()
+        self.assertEqual(preferences["default_video_format"], "mp4")
+        self.assertEqual(preferences["default_video_resolution"], "best")
+
+    def test_valid_video_preferences_are_preserved(self):
+        with tempfile.TemporaryDirectory() as folder, patch("app.SETTINGS_PATH", Path(folder) / "settings.json"):
+            Path(folder, "settings.json").write_text(
+                json.dumps({"default_video_format": "webm", "default_video_resolution": "1080p"}),
+                encoding="utf-8",
+            )
+            preferences = TunekaApp._load_preferences()
+        self.assertEqual(preferences["default_video_format"], "webm")
+        self.assertEqual(preferences["default_video_resolution"], "1080p")
 
 
 class PlaylistDownloadTests(unittest.TestCase):

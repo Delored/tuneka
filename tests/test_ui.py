@@ -208,6 +208,21 @@ class DesktopLayoutTests(unittest.TestCase):
         self.assertEqual(a.music_format.get(), 'FLAC')
         self.assertEqual(len(saved), 3)
 
+    def test_explicit_status_releases_delayed_progress(self):
+        a = self.app
+        a._progress_last_update = time.monotonic()   # force a delayed flush
+        a._thread_progress('stale progress', 40)
+        self.root.update()                            # run the scheduled tick
+        a._set_status('final status', 100)            # cancels timer, bumps epoch
+        self.assertFalse(a._progress_update_scheduled)
+        a._thread_progress('fresh progress', 55)      # must not stay frozen
+        self.assertTrue(a._progress_update_scheduled)
+        for _ in range(6):
+            self.pump()
+            time.sleep(0.05)
+        self.assertEqual(a.status.get(), 'fresh progress')
+        self.assertEqual(a.progress.target, 55)
+
     def test_chapter_download_uses_the_selected_music_format(self):
         a = self.app
         a._save_settings = lambda: None
