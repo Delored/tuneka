@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 import platform
+import queue
 import re
 import signal
 import shutil
@@ -689,7 +690,12 @@ def download_video_file(url: str, title: str, output_dir: Path, progress, *,
 
 def safe_filename(value: str) -> str:
     value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", value).strip().rstrip(".")
-    return re.sub(r"\s+", " ", value)[:160] or "track"
+    value = re.sub(r"\s+", " ", value)[:160] or "track"
+    reserved = {"CON", "PRN", "AUX", "NUL",
+                *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    if value.split(".", 1)[0].strip().upper() in reserved:
+        value = f"_{value}"[:160]
+    return value
 
 
 def safe_foldername(value: str) -> str:
@@ -700,6 +706,25 @@ def safe_foldername(value: str) -> str:
     if value.upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
         value = f"_{value}"
     return value
+
+
+def unique_path(target: Path, taken: set[Path]) -> Path:
+    """Return a target path that is unique within ``taken``.
+
+    Comparison is case-insensitive because Windows treats ``Track.mp3`` and
+    ``track.mp3`` as the same file.
+    """
+    def is_taken(path: Path) -> bool:
+        key = str(path).casefold()
+        return any(str(item).casefold() == key for item in taken)
+
+    candidate = target
+    counter = 2
+    while is_taken(candidate):
+        candidate = target.with_name(f"{target.stem} ({counter}){target.suffix}")
+        counter += 1
+    taken.add(candidate)
+    return candidate
 
 
 def timestamp(seconds: float) -> str:
@@ -828,13 +853,14 @@ def split_video(url: str, video: dict, selected: list[int], download_parent: Pat
 
         by_index = {chapter["index"]: chapter for chapter in video["chapters"]}
         tracks = []
+        taken_paths: set[Path] = set()
         for order, index in enumerate(selected, 1):
             if control:
                 control.check_cancelled()
             chapter = by_index[index]
             chapter_prefix = f"{order:02d} - " if number_tracks else ""
             filename = f"{filename_prefix}{chapter_prefix}{safe_filename(chapter['title'])}.{audio_output['extension']}"
-            target = jobdir / filename
+            target = unique_path(jobdir / filename, taken_paths)
             progress(f"Нарізаю треки… {order}/{len(selected)}", 90 + int(10 * (order - 1) / max(1, len(selected))))
             segment_duration = None
             if chapter["end"] is not None:
@@ -1167,6 +1193,15 @@ class RoundedCard(tk.Frame):
 class TunekaApp:
     def __init__(self, root: tk.Tk):
         self.root = root
+        self._ui_queue: queue.Queue = queue.Queue()
+        self._progress_lock = threading.Lock()
+        self._progress_pending: tuple[int, str, int] | None = None
+        self._progress_update_scheduled = False
+        self._progress_timer_id = None
+        self._progress_last_update = 0.0
+        # Bumped by every explicit status so a delayed progress flush cannot
+        # overwrite a final message with stale text.
+        self._status_epoch = 0
         self.video: dict | None = None
         self.busy = False
         self.download_parent = self._load_download_parent()
@@ -1237,6 +1272,33 @@ class TunekaApp:
         self._apply_theme(self.theme_name, save=False)
         self._apply_language(self.language, persist=False)
         self.root.after(100, self._bootstrap_tools)
+        self.root.after(30, self._drain_ui_queue)
+
+    def _post(self, callback):
+        # Tk is not thread-safe: route worker callbacks through the queue.
+        if threading.current_thread() is threading.main_thread():
+            self.root.after(0, callback)
+            return
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self):
+        try:
+            for _ in range(200):
+                try:
+                    callback = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    callback()
+                except Exception:
+                    self.root.report_callback_exception(*sys.exc_info())
+        finally:
+            # Keep polling even if a callback (or the error reporter) failed;
+            # losing this chain would silently drop every worker callback.
+            try:
+                self.root.after(30, self._drain_ui_queue)
+            except tk.TclError:
+                pass
 
     def _build_ui(self):
         bg, card, ink, muted, accent = "#111511", "#1b211c", "#f0f4ed", "#9aa797", "#c4e88a"
@@ -1935,9 +1997,9 @@ class TunekaApp:
         def worker():
             try:
                 playlist = playlist_info_for(url)
-                self.root.after(0, lambda: self._playlist_ready(playlist, url))
+                self._post(lambda: self._playlist_ready(playlist, url))
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._playlist_failed(error))
+                self._post(lambda error=str(exc): self._playlist_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _playlist_ready(self, playlist, url):
@@ -1993,11 +2055,11 @@ class TunekaApp:
                 result = self._playlist_download_worker(
                     playlist, entries, output_kind, music_format, resolution, video_format, parent, control,
                 )
-                self.root.after(0, lambda: self._playlist_download_done(result))
+                self._post(lambda: self._playlist_download_done(result))
             except DownloadCancelled:
-                self.root.after(0, self._download_cancelled)
+                self._post(self._download_cancelled)
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._playlist_download_failed(error))
+                self._post(lambda error=str(exc): self._playlist_download_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _playlist_download_worker(self, playlist, entries, output_kind, music_format, resolution, video_format,
@@ -2105,9 +2167,9 @@ class TunekaApp:
                         failures.append(f"{url}: {str(exc).strip()[-240:]}")
                 if not videos:
                     raise RuntimeError("Жодне відео не вдалося прочитати.\n\n" + "\n".join(failures[:5]))
-                self.root.after(0, lambda: self._videos_ready(videos, urls, failures))
+                self._post(lambda: self._videos_ready(videos, urls, failures))
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._video_failed(error))
+                self._post(lambda error=str(exc): self._video_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _video_ready(self, video, url):
@@ -2195,13 +2257,13 @@ class TunekaApp:
                 if not paths:
                     raise RuntimeError("Не вдалося завантажити відео.\n\n" + "\n".join(failures[:5]))
                 if len(videos) == 1 and len(paths) == 1 and not failures:
-                    self.root.after(0, lambda: self._video_download_done(paths[0]))
+                    self._post(lambda: self._video_download_done(paths[0]))
                 else:
-                    self.root.after(0, lambda: self._videos_download_done(paths, failures))
+                    self._post(lambda: self._videos_download_done(paths, failures))
             except DownloadCancelled:
-                self.root.after(0, self._download_cancelled)
+                self._post(self._download_cancelled)
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._video_download_failed(error))
+                self._post(lambda error=str(exc): self._video_download_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _videos_download_done(self, paths, failures):
@@ -2301,6 +2363,18 @@ class TunekaApp:
         self._set_status("Завантаження скасовано. Вже готові файли збережено.", 0)
 
     def _set_status(self, text: str, value: int | None = None):
+        with self._progress_lock:
+            # Explicit statuses supersede queued progress updates. Resetting the
+            # scheduled flag matters because the pending timer is cancelled
+            # below and would otherwise never clear it, freezing all progress.
+            self._status_epoch += 1
+            self._progress_update_scheduled = False
+            timer_id, self._progress_timer_id = self._progress_timer_id, None
+        if timer_id is not None:
+            try:
+                self.root.after_cancel(timer_id)
+            except tk.TclError:
+                pass
         self._status_source = text
         self.status.set(self._tr(text))
         if value is not None:
@@ -2384,9 +2458,15 @@ class TunekaApp:
             playlist_music_format = str(settings.get("default_playlist_music_format", "mp3")).lower()
             if playlist_music_format not in AUDIO_FORMATS:
                 playlist_music_format = "mp3"
+            video_format = str(settings.get("default_video_format", "mp4")).lower()
+            if video_format not in ("mp4", "mkv", "webm"):
+                video_format = "mp4"
+            video_resolution = settings.get("default_video_resolution", "best")
+            if video_resolution not in ("best", "2160p", "1440p", "1080p", "720p", "480p", "360p"):
+                video_resolution = "best"
             return {
-                "default_video_format": settings.get("default_video_format", "mp4"),
-                "default_video_resolution": settings.get("default_video_resolution", "best"),
+                "default_video_format": video_format,
+                "default_video_resolution": video_resolution,
                 "default_playlist_output": playlist_output,
                 "default_playlist_music_format": playlist_music_format,
                 "language": settings.get("language", "en"),
@@ -2395,6 +2475,7 @@ class TunekaApp:
             return {}
 
     def _save_settings(self):
+        temporary = None
         try:
             settings = {}
             if SETTINGS_PATH.exists():
@@ -2409,9 +2490,20 @@ class TunekaApp:
             settings["default_playlist_output"] = self.default_playlist_output
             settings["default_playlist_music_format"] = self.default_playlist_music_format
             settings["language"] = self.language
-            SETTINGS_PATH.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+            fd, temporary_name = tempfile.mkstemp(prefix=".settings.", suffix=".json", dir=SETTINGS_PATH.parent)
+            temporary = Path(temporary_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(settings, output, ensure_ascii=False, indent=2)
+                output.write("\n")
+            os.replace(temporary, SETTINGS_PATH)
         except OSError:
             pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _apply_theme(self, theme_name: str, *, save=True):
         if theme_name not in THEMES:
@@ -2644,11 +2736,34 @@ class TunekaApp:
             self._show_dialog("Налаштування", f"Теку вибрано, але не вдалося зберегти вибір: {exc}", "warning")
 
     def _thread_progress(self, text: str, value: int):
-        def update():
-            self._set_status(text)
-            if value > 0 or not self.progress.indeterminate:
-                self.progress.set_value(value)
-        self.root.after(0, update)
+        with self._progress_lock:
+            self._progress_pending = (self._status_epoch, text, value)
+            if self._progress_update_scheduled:
+                return
+            self._progress_update_scheduled = True
+        self._post(self._schedule_progress_update)
+
+    def _schedule_progress_update(self):
+        delay = 0.1 - (time.monotonic() - self._progress_last_update)
+        if delay <= 0:
+            self._flush_progress()
+        elif self._progress_timer_id is None:
+            self._progress_timer_id = self.root.after(max(1, int(delay * 1000)), self._flush_progress)
+
+    def _flush_progress(self):
+        with self._progress_lock:
+            pending = self._progress_pending
+            self._progress_pending = None
+            self._progress_update_scheduled = False
+            self._progress_timer_id = None
+            epoch = self._status_epoch
+        if pending is None or pending[0] != epoch:
+            return
+        self._progress_last_update = time.monotonic()
+        _epoch, text, value = pending
+        self._set_status(text)
+        if value > 0 or not self.progress.indeterminate:
+            self.progress.set_value(value)
 
     def _bootstrap_tools(self):
         self.busy = True
@@ -2656,9 +2771,9 @@ class TunekaApp:
         def worker():
             try:
                 ensure_tools(self._thread_progress)
-                self.root.after(0, self._tools_ready)
+                self._post(self._tools_ready)
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._tools_failed(error))
+                self._post(lambda error=str(exc): self._tools_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _tools_ready(self):
@@ -2692,9 +2807,9 @@ class TunekaApp:
         def worker():
             try:
                 ensure_tools(self._thread_progress, force=True)
-                self.root.after(0, self._tools_ready)
+                self._post(self._tools_ready)
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._tools_failed(error))
+                self._post(lambda error=str(exc): self._tools_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _set_tool_actions_enabled(self, enabled):
@@ -2733,9 +2848,9 @@ class TunekaApp:
                         failures.append(f"{url}: {str(exc).strip()[-240:]}")
                 if not sources:
                     raise RuntimeError("Жодне відео не вдалося прочитати.\n\n" + "\n".join(failures[:5]))
-                self.root.after(0, lambda: self._show_videos(sources, urls, failures))
+                self._post(lambda: self._show_videos(sources, urls, failures))
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._info_failed(error))
+                self._post(lambda error=str(exc): self._info_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _show_video(self, video: dict, url: str):
@@ -2863,13 +2978,13 @@ class TunekaApp:
                 if not tracks:
                     raise RuntimeError("Не вдалося завантажити вибрані треки.\n\n" + "\n".join(failures[:5]))
                 output_dir = output_dirs[0] if len(output_dirs) == 1 else download_parent
-                self.root.after(0, lambda: self._download_done(
+                self._post(lambda: self._download_done(
                     output_dir, tracks, cover_warning, failures, audio_format,
                 ))
             except DownloadCancelled:
-                self.root.after(0, self._download_cancelled)
+                self._post(self._download_cancelled)
             except Exception as exc:
-                self.root.after(0, lambda error=str(exc): self._download_failed(error))
+                self._post(lambda error=str(exc): self._download_failed(error))
         threading.Thread(target=worker, daemon=True).start()
 
     def _download_done(self, output_dir: Path, tracks: list[Path], cover_warning: bool, failures=None,
