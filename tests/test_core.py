@@ -205,7 +205,7 @@ class ProcessSupervisionTests(unittest.TestCase):
                  "chapters": [{"index": 0, "title": "One", "start": 0, "end": 10}]}
         with tempfile.TemporaryDirectory() as folder, \
                 patch("app.subprocess.Popen", FakeYtDlpProcess), \
-                patch("app.run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                patch("media.run", return_value=subprocess.CompletedProcess([], 0, "", "")):
             split_video("https://youtube.com/watch?v=abcdefghijk", video, [0], Path(folder),
                         lambda *_args: None)
 
@@ -288,15 +288,15 @@ class ToolFallbackTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             bin_dir = Path(folder) / "bin"
-            with patch("app.latest_ytdlp_asset", side_effect=RuntimeError("rate limited")), \
-                    patch("app.latest_ffmpeg_asset",
+            with patch("tools.latest_ytdlp_asset", side_effect=RuntimeError("rate limited")), \
+                    patch("tools.latest_ffmpeg_asset",
                           return_value=("https://raw.githubusercontent.com/imageio/imageio-binaries/abc/ffmpeg/ffmpeg", 6, None)), \
-                    patch("app.download_verified_file", side_effect=fake_download), \
-                    patch("app.validate_binary", return_value=True), \
-                    patch("app.BIN_DIR", bin_dir), \
-                    patch("app.YTDLP_PATH", bin_dir / yt_asset), \
-                    patch("app.FFMPEG_PATH", bin_dir / ffmpeg_asset), \
-                    patch("app.TOOLS_INTEGRITY_PATH", bin_dir / "integrity.json"):
+                    patch("tools.download_verified_file", side_effect=fake_download), \
+                    patch("tools.validate_binary", return_value=True), \
+                    patch("tools.BIN_DIR", bin_dir), \
+                    patch("tools.YTDLP_PATH", bin_dir / yt_asset), \
+                    patch("tools.FFMPEG_PATH", bin_dir / ffmpeg_asset), \
+                    patch("tools.TOOLS_INTEGRITY_PATH", bin_dir / "integrity.json"):
                 ensure_tools(lambda *_args: None)
 
             self.assertEqual((bin_dir / yt_asset).read_bytes(), b"binary")
@@ -326,15 +326,15 @@ class ToolFallbackTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             bin_dir = Path(folder) / "bin"
-            with patch("app.latest_ytdlp_asset",
+            with patch("tools.latest_ytdlp_asset",
                        return_value=("https://github.com/yt-dlp/yt-dlp/releases/download/x/yt-dlp", 6, None)), \
-                    patch("app.latest_ffmpeg_asset", side_effect=RuntimeError("GitHub API недоступний")), \
-                    patch("app.download_verified_file", side_effect=fake_download), \
-                    patch("app.validate_binary", return_value=True), \
-                    patch("app.BIN_DIR", bin_dir), \
-                    patch("app.YTDLP_PATH", bin_dir / yt_asset), \
-                    patch("app.FFMPEG_PATH", bin_dir / ffmpeg_asset), \
-                    patch("app.TOOLS_INTEGRITY_PATH", bin_dir / "integrity.json"):
+                    patch("tools.latest_ffmpeg_asset", side_effect=RuntimeError("GitHub API недоступний")), \
+                    patch("tools.download_verified_file", side_effect=fake_download), \
+                    patch("tools.validate_binary", return_value=True), \
+                    patch("tools.BIN_DIR", bin_dir), \
+                    patch("tools.YTDLP_PATH", bin_dir / yt_asset), \
+                    patch("tools.FFMPEG_PATH", bin_dir / ffmpeg_asset), \
+                    patch("tools.TOOLS_INTEGRITY_PATH", bin_dir / "integrity.json"):
                 with self.assertRaises(RuntimeError):
                     ensure_tools(lambda *_args: None)
 
@@ -378,7 +378,7 @@ class DownloadRetryTests(unittest.TestCase):
 class AudioExportTests(unittest.TestCase):
     def test_video_without_chapters_is_reported_as_one_track(self):
         payload = json.dumps({"title": "Single mix", "duration": 90, "chapters": None})
-        with patch("app.run", return_value=subprocess.CompletedProcess([], 0, payload, "")):
+        with patch("media.run", return_value=subprocess.CompletedProcess([], 0, payload, "")):
             video = info_for("https://youtube.com/watch?v=abcdefghijk")
         self.assertFalse(video["has_chapters"])
         self.assertEqual(len(video["chapters"]), 1)
@@ -414,7 +414,7 @@ class AudioExportTests(unittest.TestCase):
                 "has_chapters": has_chapters,
                 "chapters": [{"index": 0, "title": "Track: One", "start": 0, "end": 60}],
             }
-            with patch("app.subprocess.Popen", FakeYtDlpProcess), patch("app.run", side_effect=fake_ffmpeg):
+            with patch("app.subprocess.Popen", FakeYtDlpProcess), patch("media.run", side_effect=fake_ffmpeg):
                 jobdir, tracks, cover_warning = split_video(
                     "https://youtube.com/watch?v=abcdefghijk", video, [0], parent,
                     lambda *_args: None, audio_format=audio_format,
