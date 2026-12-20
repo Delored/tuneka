@@ -149,7 +149,7 @@ class IntegrityCacheTests(unittest.TestCase):
         self.integrity = Path(self._temp.name) / "integrity.json"
         self.tool = Path(self._temp.name) / "yt-dlp"
         self.tool.write_bytes(b"binary")
-        patcher = patch("app.TOOLS_INTEGRITY_PATH", self.integrity)
+        patcher = patch("tools.TOOLS_INTEGRITY_PATH", self.integrity)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -163,37 +163,37 @@ class IntegrityCacheTests(unittest.TestCase):
 
     def test_matching_record_and_binary_is_verified(self):
         self.seed()
-        with patch("app.validate_binary", return_value=True):
+        with patch("tools.validate_binary", return_value=True):
             self.assertTrue(cached_tool_is_verified(self.tool, "yt-dlp", "--version"))
 
     def test_size_mismatch_is_not_verified(self):
         self.seed(size=999)
-        with patch("app.validate_binary", return_value=True):
+        with patch("tools.validate_binary", return_value=True):
             self.assertFalse(cached_tool_is_verified(self.tool, "yt-dlp", "--version"))
 
     def test_digest_mismatch_is_not_verified(self):
         self.seed(digest="0" * 64)
-        with patch("app.validate_binary", return_value=True):
+        with patch("tools.validate_binary", return_value=True):
             self.assertFalse(cached_tool_is_verified(self.tool, "yt-dlp", "--version"))
 
     def test_unrunnable_binary_is_not_verified(self):
         self.seed()
-        with patch("app.validate_binary", return_value=False):
+        with patch("tools.validate_binary", return_value=False):
             self.assertFalse(cached_tool_is_verified(self.tool, "yt-dlp", "--version"))
 
     def test_missing_integrity_file_is_not_verified(self):
         self.integrity.unlink(missing_ok=True)
-        with patch("app.validate_binary", return_value=True):
+        with patch("tools.validate_binary", return_value=True):
             self.assertFalse(cached_tool_is_verified(self.tool, "yt-dlp", "--version"))
 
     def test_corrupt_integrity_file_is_not_verified(self):
         self.integrity.write_text("{not json", encoding="utf-8")
-        with patch("app.validate_binary", return_value=True):
+        with patch("tools.validate_binary", return_value=True):
             self.assertFalse(cached_tool_is_verified(self.tool, "yt-dlp", "--version"))
 
     def test_missing_name_key_is_not_verified(self):
         self.integrity.write_text(json.dumps({"other": {"size": 1, "sha256": "x"}}), encoding="utf-8")
-        with patch("app.validate_binary", return_value=True):
+        with patch("tools.validate_binary", return_value=True):
             self.assertFalse(cached_tool_is_verified(self.tool, "yt-dlp", "--version"))
 
     def test_record_verified_tool_keeps_other_records(self):
@@ -393,7 +393,7 @@ class DownloadVerifiedFileTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch("urllib.request.build_opener", return_value=opener))
             if cap is not None:
-                stack.enter_context(patch("app.MAX_ASSET_DOWNLOAD_BYTES", cap))
+                stack.enter_context(patch("tools.MAX_ASSET_DOWNLOAD_BYTES", cap))
             path = download_verified_file(url, self.target, expected_size, expected_sha256,
                                           blob_sha1, self.hosts,
                                           lambda done, total: progress_calls.append((done, total)))
@@ -498,7 +498,7 @@ class FallbackResolverTests(unittest.TestCase):
         self._temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._temp.cleanup)
         self.folder = Path(self._temp.name)
-        patcher = patch("app.BIN_DIR", self.folder)
+        patcher = patch("tools.BIN_DIR", self.folder)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -511,7 +511,7 @@ class FallbackResolverTests(unittest.TestCase):
 
     def test_resolves_digest_from_sums_and_removes_the_staged_file(self):
         sums_text = f"# sums\n{DIGIT}  yt-dlp_linux\n"
-        with patch("app.download_verified_file", side_effect=self.fake_download(sums_text.encode())) as dl:
+        with patch("tools.download_verified_file", side_effect=self.fake_download(sums_text.encode())) as dl:
             url, size, digest = ytdlp_asset_without_api("yt-dlp_linux", {"github.com"}, lambda *_a: None)
         self.assertEqual(url, "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux")
         self.assertIsNone(size)
@@ -523,7 +523,7 @@ class FallbackResolverTests(unittest.TestCase):
 
     def test_missing_asset_in_sums_raises_and_cleans_up(self):
         sums_text = f"{DIGIT}  something-else\n"
-        with patch("app.download_verified_file", side_effect=self.fake_download(sums_text.encode())):
+        with patch("tools.download_verified_file", side_effect=self.fake_download(sums_text.encode())):
             with self.assertRaisesRegex(RuntimeError, "не містить файл"):
                 ytdlp_asset_without_api("yt-dlp_linux", {"github.com"}, lambda *_a: None)
         self.assertFalse((self.folder / ".staged").exists())
@@ -538,7 +538,7 @@ class EnsureToolsCacheTests(unittest.TestCase):
                             ("YTDLP_PATH", self.folder / "yt-dlp"),
                             ("FFMPEG_PATH", self.folder / "ffmpeg"),
                             ("TOOLS_INTEGRITY_PATH", self.folder / "integrity.json")):
-            patcher = patch("app." + name, value)
+            patcher = patch("tools." + name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.messages = []
@@ -547,9 +547,9 @@ class EnsureToolsCacheTests(unittest.TestCase):
         self.messages.append((text, value))
 
     def test_verified_cache_skips_all_downloads(self):
-        with patch("app.cached_tool_is_verified", return_value=True), \
-                patch("app.latest_ytdlp_asset") as yt, patch("app.latest_ffmpeg_asset") as ff, \
-                patch("app.download_verified_file") as dl:
+        with patch("tools.cached_tool_is_verified", return_value=True), \
+                patch("tools.latest_ytdlp_asset") as yt, patch("tools.latest_ffmpeg_asset") as ff, \
+                patch("tools.download_verified_file") as dl:
             app.ensure_tools(self.progress)
         yt.assert_not_called()
         ff.assert_not_called()
@@ -565,15 +565,15 @@ class EnsureToolsCacheTests(unittest.TestCase):
             staged.write_bytes(content)
             return staged
 
-        with patch("app.latest_ytdlp_asset",
+        with patch("tools.latest_ytdlp_asset",
                    return_value=("https://github.com/yt-dlp/yt-dlp/releases/download/x/yt-dlp_linux",
                                  len(content), digest)), \
-                patch("app.latest_ffmpeg_asset",
+                patch("tools.latest_ffmpeg_asset",
                       return_value=("https://raw.githubusercontent.com/imageio/imageio-binaries/c/x",
                                     len(content), "c" * 40)), \
-                patch("app.download_verified_file", side_effect=fake_download), \
-                patch("app.validate_binary", return_value=True), \
-                patch("app.file_sha256", return_value=(len(content), digest)):
+                patch("tools.download_verified_file", side_effect=fake_download), \
+                patch("tools.validate_binary", return_value=True), \
+                patch("tools.file_sha256", return_value=(len(content), digest)):
             app.ensure_tools(self.progress, force=True)
 
         self.assertEqual((self.folder / "yt-dlp").read_bytes(), content)
