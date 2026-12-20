@@ -18,6 +18,7 @@ from app import (  # noqa: E402
     TunekaApp,
     fallback_download_urls,
     ensure_tools,
+    _tool_download_progress,
     info_for,
     iter_process_output,
     parse_sha256_sums,
@@ -250,6 +251,22 @@ class ToolFallbackTests(unittest.TestCase):
                          "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS")
         with self.assertRaises(RuntimeError):
             fallback_download_urls("../escape")
+        with self.assertRaises(RuntimeError):
+            fallback_download_urls("..")
+
+    def test_conflicting_sums_entries_are_rejected(self):
+        digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        text = f"{digest}  yt-dlp\n{'0' * 64}  yt-dlp\n"
+        with self.assertRaisesRegex(RuntimeError, "конфліктн"):
+            parse_sha256_sums(text)
+
+    def test_download_progress_without_a_known_size_reports_bytes(self):
+        reported = []
+        report = _tool_download_progress(lambda text, value: reported.append((text, value)), "yt-dlp")
+        report(1_500_000, None)
+        self.assertEqual(reported, [("Завантажую yt-dlp… 1464 KiB", 0)])
+        report(50, 100)
+        self.assertEqual(reported[-1], ("Завантажую yt-dlp… 50%", 50))
 
     def test_ensure_tools_falls_back_when_the_api_fails(self):
         yt_asset, ffmpeg_asset = tool_assets()

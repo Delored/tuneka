@@ -245,6 +245,10 @@ ERROR_TO_EN = {
         "The cover image exceeds the allowed size.",
     "yt-dlp не відповідає. Завантаження зупинено.":
         "yt-dlp stopped responding. The download was stopped.",
+    "Назва файлу yt-dlp має неочікуваний формат.":
+        "The yt-dlp file name has an unexpected format.",
+    "Офіційний SHA2-256SUMS містить конфліктні записи для одного файла.":
+        "The official SHA2-256SUMS file contains conflicting entries for one file.",
 }
 
 ERROR_PATTERNS = (

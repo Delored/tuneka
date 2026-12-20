@@ -223,7 +223,7 @@ def latest_ytdlp_asset(asset_name: str) -> tuple[str, int, str]:
 
 def fallback_download_urls(asset_name: str) -> tuple[str, str]:
     """Static release URLs that work when the GitHub REST API is unavailable."""
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", asset_name):
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", asset_name) or not asset_name.strip("."):
         raise RuntimeError("Назва файлу yt-dlp має неочікуваний формат.")
     base = f"https://github.com/{YTDLP_REPO}/releases/latest/download/"
     binary = urljoin(base, asset_name)
@@ -248,7 +248,10 @@ def parse_sha256_sums(text: str) -> dict[str, str]:
         filename = rest.lstrip("*").strip()
         if not filename or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
             continue
-        digests[filename] = digest.lower()
+        digest = digest.lower()
+        if filename in digests and digests[filename] != digest:
+            raise RuntimeError("Офіційний SHA2-256SUMS містить конфліктні записи для одного файла.")
+        digests[filename] = digest
     return digests
 
 
@@ -339,7 +342,7 @@ def download_verified_file(url: str, target: Path, expected_size: int | None, ex
                 digest.update(chunk)
                 if git_blob_digest is not None:
                     git_blob_digest.update(chunk)
-                progress(received, expected_size or received)
+                progress(received, expected_size)
         sha256_ok = expected_sha256 is None or digest.hexdigest() == expected_sha256
         blob_ok = git_blob_digest is None or expected_git_blob_sha1 is None or \
             git_blob_digest.hexdigest() == expected_git_blob_sha1
