@@ -243,6 +243,8 @@ ERROR_TO_EN = {
         "Resuming downloads is currently supported on Linux and macOS.",
     "Зображення обкладинки перевищує допустимий розмір.":
         "The cover image exceeds the allowed size.",
+    "yt-dlp не відповідає. Завантаження зупинено.":
+        "yt-dlp stopped responding. The download was stopped.",
 }
 
 ERROR_PATTERNS = (

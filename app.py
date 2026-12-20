@@ -54,6 +54,10 @@ IMAGEIO_REPO_API = "https://api.github.com/repos/imageio/imageio-binaries"
 IMAGEIO_DOWNLOAD_HOSTS = {"raw.githubusercontent.com"}
 YOUTUBE_THUMBNAIL_HOSTS = {"i.ytimg.com", "img.youtube.com"}
 MAX_COVER_BYTES = 5 * 1024 * 1024
+# A silent yt-dlp or ffmpeg process is treated as hung after this many seconds.
+# Merging multi-gigabyte streams can stay quiet for a while, so the limit is
+# generous; it only exists to break a permanent stall.
+PROCESS_IDLE_TIMEOUT = 30 * 60
 AUDIO_FORMATS = {
     "mp3": {"extension": "mp3", "codec": ["-c:a", "libmp3lame", "-q:a", "2"], "cover": True},
     "m4a": {"extension": "m4a", "codec": ["-c:a", "aac", "-b:a", "192k"], "cover": True},
@@ -465,9 +469,23 @@ class DownloadController:
     def _send_signal(process, sig):
         try:
             if os.name == "nt":
-                process.send_signal(sig)
+                # signal.SIGKILL is not defined on Windows; every caller uses
+                # Popen.kill() there instead, but stay safe if one does not.
+                if sig == getattr(signal, "SIGKILL", None):
+                    process.kill()
+                else:
+                    process.send_signal(sig)
             else:
                 os.killpg(process.pid, sig)
+            return
+        except (OSError, ProcessLookupError):
+            pass
+        # The process may no longer lead its own group; signal it directly.
+        try:
+            if sig == getattr(signal, "SIGKILL", None):
+                process.kill()
+            else:
+                process.send_signal(sig)
         except (OSError, ProcessLookupError):
             pass
 
@@ -480,6 +498,94 @@ class DownloadController:
             try:
                 process.terminate()
             except OSError:
+                pass
+
+    @classmethod
+    def _wait_or_kill(cls, process, timeout: float = 5.0) -> bool:
+        """Wait for a terminated process, escalating to SIGKILL when needed."""
+        try:
+            process.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            pass
+        if os.name != "nt":
+            cls._send_signal(process, signal.SIGKILL)
+        else:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=5)
+            return True
+        except subprocess.TimeoutExpired:
+            pass
+        # Last resort: kill the process itself, even if the group is gone.
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+
+def iter_process_output(process, control: DownloadController | None = None,
+                        idle_timeout: float = PROCESS_IDLE_TIMEOUT):
+    """Yield stdout lines, stopping a process that stays silent for too long.
+
+    A blocked ``for line in process.stdout`` never returns when the child hangs
+    without output, so the read happens in a helper thread and the caller keeps
+    a wall-clock deadline.
+    """
+    lines: queue.Queue = queue.Queue()
+    stopped = threading.Event()
+
+    def reader():
+        try:
+            for line in process.stdout or []:
+                if stopped.is_set():
+                    break
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
+    last_output = time.monotonic()
+    try:
+        while True:
+            if control:
+                control.check_cancelled()
+            try:
+                line = lines.get(timeout=0.5)
+            except queue.Empty:
+                if control:
+                    control.check_cancelled()
+                    if control.paused:
+                        # A paused process is stopped, not hung.
+                        last_output = time.monotonic()
+                        continue
+                if time.monotonic() - last_output > idle_timeout:
+                    DownloadController._terminate(process)
+                    DownloadController._wait_or_kill(process)
+                    raise RuntimeError("yt-dlp не відповідає. Завантаження зупинено.")
+                continue
+            if line is None:
+                return
+            last_output = time.monotonic()
+            yield line
+    finally:
+        stopped.set()
+        stream = getattr(process, "stdout", None)
+        close = getattr(stream, "close", None)
+        if close is not None:
+            try:
+                close()
+            except (OSError, ValueError):
                 pass
 
 
@@ -498,12 +604,16 @@ def run_controlled(args: list[str], timeout: int, controller: DownloadController
                 controller.check_cancelled()
                 if not controller.paused and time.monotonic() >= deadline:
                     DownloadController._terminate(process)
-                    process.communicate()
+                    DownloadController._wait_or_kill(process)
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                     raise subprocess.TimeoutExpired(args, timeout)
     finally:
         if process.poll() is None:
             DownloadController._terminate(process)
-            process.wait()
+            DownloadController._wait_or_kill(process)
         controller.detach(process)
     controller.check_cancelled()
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
@@ -609,7 +719,7 @@ def download_video_file(url: str, title: str, output_dir: Path, progress, *,
     progress("Отримую інформацію про відео…", 0)
     last_phase = None
     try:
-        for line in process.stdout or []:
+        for line in iter_process_output(process, control):
             if control:
                 control.check_cancelled()
             line = line.strip()
@@ -655,7 +765,7 @@ def download_video_file(url: str, title: str, output_dir: Path, progress, *,
         if control:
             if process.poll() is None:
                 DownloadController._terminate(process)
-                process.wait()
+                DownloadController._wait_or_kill(process)
             control.detach(process)
     if control:
         try:
@@ -803,8 +913,8 @@ def split_video(url: str, video: dict, selected: list[int], download_parent: Pat
         if cover_path is None and audio_output["cover"]:
             cover_warning = True
         source_template = str(Path(temporary_dir) / "source.%(ext)s")
-        command = [str(YTDLP_PATH), "--no-warnings", "--no-progress", "--no-colors", "--no-playlist", "-f", "bestaudio/best",
-                   "-o", source_template, "--print", "after_move:filepath", url]
+        command = [str(YTDLP_PATH), "--no-warnings", "--newline", "--progress", "--no-colors", "--no-playlist",
+                   "-f", "bestaudio/best", "-o", source_template, "--print", "after_move:filepath", url]
         progress("Завантажую аудіо…", 0)
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    bufsize=1, **process_group_kwargs())
@@ -813,7 +923,7 @@ def split_video(url: str, video: dict, selected: list[int], download_parent: Pat
         source = None
         output_lines = []
         try:
-            for line in process.stdout or []:
+            for line in iter_process_output(process, control):
                 if control:
                     control.check_cancelled()
                 line = line.strip()
@@ -833,7 +943,7 @@ def split_video(url: str, video: dict, selected: list[int], download_parent: Pat
             if control:
                 if process.poll() is None:
                     DownloadController._terminate(process)
-                    process.wait()
+                    DownloadController._wait_or_kill(process)
                 control.detach(process)
         if control:
             control.check_cancelled()

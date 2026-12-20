@@ -1,8 +1,10 @@
 """Fast, display-free tests for core validation and formatting helpers."""
+import os
 import sys
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,8 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import (  # noqa: E402
     AUDIO_FORMATS,
+    DownloadController,
     TunekaApp,
     info_for,
+    iter_process_output,
     parse_youtube_urls,
     retry_download_once_on_403,
     safe_filename,
@@ -128,6 +132,91 @@ class ErrorLocalizationTests(unittest.TestCase):
     def test_ukrainian_ui_keeps_original_error_text(self):
         message = "Завантаження перенаправлено на недозволене джерело."
         self.assertEqual(translate_error(message, "uk"), message)
+
+    def test_translates_idle_process_error(self):
+        self.assertEqual(
+            translate_error("yt-dlp не відповідає. Завантаження зупинено.", "en"),
+            "yt-dlp stopped responding. The download was stopped.",
+        )
+
+
+class ProcessSupervisionTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX process groups required")
+    def test_stubborn_process_is_killed_after_grace_period(self):
+        process = subprocess.Popen(
+            [sys.executable, "-c",
+             "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            DownloadController._terminate(process)
+            started = time.monotonic()
+            self.assertTrue(DownloadController._wait_or_kill(process, timeout=0.3))
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_process_lines_are_streamed(self):
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", "print('one'); print('two')"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        try:
+            lines = [line.strip() for line in iter_process_output(process, idle_timeout=5)]
+            process.wait(timeout=5)
+        finally:
+            process.stdout.close()
+        self.assertEqual(lines, ["one", "two"])
+
+    def test_audio_download_keeps_progress_output_alive(self):
+        commands = []
+
+        class FakeYtDlpProcess:
+            def __init__(self, command, **_kwargs):
+                commands.append(command)
+                output_template = Path(command[command.index("-o") + 1])
+                self.source = Path(str(output_template).replace("%(ext)s", "webm"))
+                self.source.write_bytes(b"audio source")
+                self.stdout = iter([str(self.source)])
+                self.returncode = 0
+
+            def wait(self):
+                return self.returncode
+
+            def poll(self):
+                return self.returncode
+
+        video = {"title": "Mix", "thumbnail": None, "has_chapters": True,
+                 "chapters": [{"index": 0, "title": "One", "start": 0, "end": 10}]}
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("app.subprocess.Popen", FakeYtDlpProcess), \
+                patch("app.run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            split_video("https://youtube.com/watch?v=abcdefghijk", video, [0], Path(folder),
+                        lambda *_args: None)
+
+        self.assertNotIn("--no-progress", commands[0])
+        for flag in ("--newline", "--progress"):
+            self.assertIn(flag, commands[0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups required")
+    def test_silent_process_is_stopped_after_idle_timeout(self):
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+        try:
+            with self.assertRaisesRegex(RuntimeError, "не відповідає"):
+                for _line in iter_process_output(process, idle_timeout=0.3):
+                    pass
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            process.stdout.close()
 
 
 class DownloadRetryTests(unittest.TestCase):
