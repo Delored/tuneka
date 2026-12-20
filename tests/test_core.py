@@ -1,4 +1,5 @@
 """Fast, display-free tests for core validation and formatting helpers."""
+import hashlib
 import os
 import sys
 import json
@@ -15,14 +16,19 @@ from app import (  # noqa: E402
     AUDIO_FORMATS,
     DownloadController,
     TunekaApp,
+    fallback_download_urls,
+    ensure_tools,
+    _tool_download_progress,
     info_for,
     iter_process_output,
+    parse_sha256_sums,
     parse_youtube_urls,
     retry_download_once_on_403,
     safe_filename,
     safe_foldername,
     split_video,
     timestamp,
+    tool_assets,
     unique_path,
     valid_youtube_url,
     youtube_video_url_from_entry,
@@ -139,6 +145,12 @@ class ErrorLocalizationTests(unittest.TestCase):
             "yt-dlp stopped responding. The download was stopped.",
         )
 
+    def test_translates_missing_sums_entry_error(self):
+        self.assertEqual(
+            translate_error("Офіційний SHA2-256SUMS не містить файл yt-dlp_linux.", "en"),
+            "The official SHA2-256SUMS file does not contain yt-dlp_linux.",
+        )
+
 
 class ProcessSupervisionTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX process groups required")
@@ -217,6 +229,116 @@ class ProcessSupervisionTests(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=5)
             process.stdout.close()
+
+
+class ToolFallbackTests(unittest.TestCase):
+    def test_sha256_sums_files_are_parsed(self):
+        digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        text = (
+            "# SHA256 sums for the latest release\n"
+            f"{digest}  yt-dlp\n"
+            f"{digest.upper()} *yt-dlp.exe\n"
+            "not-a-digest  junk\n"
+            "\n"
+        )
+        self.assertEqual(parse_sha256_sums(text), {"yt-dlp": digest, "yt-dlp.exe": digest})
+
+    def test_fallback_assets_point_at_static_release_files(self):
+        binary, sums = fallback_download_urls("yt-dlp_linux")
+        self.assertEqual(binary,
+                         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux")
+        self.assertEqual(sums,
+                         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS")
+        with self.assertRaises(RuntimeError):
+            fallback_download_urls("../escape")
+        with self.assertRaises(RuntimeError):
+            fallback_download_urls("..")
+
+    def test_conflicting_sums_entries_are_rejected(self):
+        digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        text = f"{digest}  yt-dlp\n{'0' * 64}  yt-dlp\n"
+        with self.assertRaisesRegex(RuntimeError, "конфліктн"):
+            parse_sha256_sums(text)
+
+    def test_download_progress_without_a_known_size_reports_bytes(self):
+        reported = []
+        report = _tool_download_progress(lambda text, value: reported.append((text, value)), "yt-dlp")
+        report(1_500_000, None)
+        self.assertEqual(reported, [("Завантажую yt-dlp… 1464 KiB", 0)])
+        report(50, 100)
+        self.assertEqual(reported[-1], ("Завантажую yt-dlp… 50%", 50))
+
+    def test_ensure_tools_falls_back_when_the_api_fails(self):
+        yt_asset, ffmpeg_asset = tool_assets()
+        binary_digest = hashlib.sha256(b"binary").hexdigest()
+        sums_text = f"{binary_digest}  {yt_asset}\n"
+        calls = []
+
+        def fake_download(url, target_path, expected_size, sha256, blob, hosts, progress):
+            calls.append({"url": url, "size": expected_size, "sha256": sha256})
+            if url.endswith("SHA2-256SUMS"):
+                content = sums_text.encode("utf-8")
+            elif "yt-dlp" in url:
+                content = b"binary"
+            else:
+                content = b"ffmpeg"
+            fd, name = tempfile.mkstemp(dir=str(target_path.parent))
+            Path(name).write_bytes(content)
+            return Path(name)
+
+        with tempfile.TemporaryDirectory() as folder:
+            bin_dir = Path(folder) / "bin"
+            with patch("app.latest_ytdlp_asset", side_effect=RuntimeError("rate limited")), \
+                    patch("app.latest_ffmpeg_asset",
+                          return_value=("https://raw.githubusercontent.com/imageio/imageio-binaries/abc/ffmpeg/ffmpeg", 6, None)), \
+                    patch("app.download_verified_file", side_effect=fake_download), \
+                    patch("app.validate_binary", return_value=True), \
+                    patch("app.BIN_DIR", bin_dir), \
+                    patch("app.YTDLP_PATH", bin_dir / yt_asset), \
+                    patch("app.FFMPEG_PATH", bin_dir / ffmpeg_asset), \
+                    patch("app.TOOLS_INTEGRITY_PATH", bin_dir / "integrity.json"):
+                ensure_tools(lambda *_args: None)
+
+            self.assertEqual((bin_dir / yt_asset).read_bytes(), b"binary")
+            self.assertEqual(len(calls), 3)
+
+            sums_call, binary_call, ffmpeg_call = calls[0], calls[1], calls[2]
+            self.assertTrue(sums_call["url"].endswith("SHA2-256SUMS"))
+            self.assertIsNone(sums_call["size"])
+            self.assertIsNone(sums_call["sha256"])
+            self.assertEqual(binary_call["url"],
+                             f"https://github.com/yt-dlp/yt-dlp/releases/latest/download/{yt_asset}")
+            self.assertIsNone(binary_call["size"])
+            self.assertEqual(binary_call["sha256"], binary_digest)
+            self.assertEqual(ffmpeg_call["size"], 6)
+            record = json.loads((bin_dir / "integrity.json").read_text(encoding="utf-8"))["yt-dlp"]
+            self.assertEqual(record["sha256"], binary_digest)
+
+    def test_ffmpeg_api_failure_is_reported_without_a_silent_fallback(self):
+        yt_asset, ffmpeg_asset = tool_assets()
+        calls = []
+
+        def fake_download(url, target_path, expected_size, sha256, blob, hosts, progress):
+            calls.append({"url": url})
+            fd, name = tempfile.mkstemp(dir=str(target_path.parent))
+            Path(name).write_bytes(b"binary")
+            return Path(name)
+
+        with tempfile.TemporaryDirectory() as folder:
+            bin_dir = Path(folder) / "bin"
+            with patch("app.latest_ytdlp_asset",
+                       return_value=("https://github.com/yt-dlp/yt-dlp/releases/download/x/yt-dlp", 6, None)), \
+                    patch("app.latest_ffmpeg_asset", side_effect=RuntimeError("GitHub API недоступний")), \
+                    patch("app.download_verified_file", side_effect=fake_download), \
+                    patch("app.validate_binary", return_value=True), \
+                    patch("app.BIN_DIR", bin_dir), \
+                    patch("app.YTDLP_PATH", bin_dir / yt_asset), \
+                    patch("app.FFMPEG_PATH", bin_dir / ffmpeg_asset), \
+                    patch("app.TOOLS_INTEGRITY_PATH", bin_dir / "integrity.json"):
+                with self.assertRaises(RuntimeError):
+                    ensure_tools(lambda *_args: None)
+
+        self.assertEqual(calls, [{"url": "https://github.com/yt-dlp/yt-dlp/releases/download/x/yt-dlp"}])
 
 
 class DownloadRetryTests(unittest.TestCase):

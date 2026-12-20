@@ -245,6 +245,10 @@ ERROR_TO_EN = {
         "The cover image exceeds the allowed size.",
     "yt-dlp не відповідає. Завантаження зупинено.":
         "yt-dlp stopped responding. The download was stopped.",
+    "Назва файлу yt-dlp має неочікуваний формат.":
+        "The yt-dlp file name has an unexpected format.",
+    "Офіційний SHA2-256SUMS містить конфліктні записи для одного файла.":
+        "The official SHA2-256SUMS file contains conflicting entries for one file.",
 }
 
 ERROR_PATTERNS = (
@@ -252,6 +256,8 @@ ERROR_PATTERNS = (
      lambda match: f"Platform {match.group(1)} is not supported yet."),
     (re.compile(r"Офіційний реліз yt-dlp не містить файл (.+)\."),
      lambda match: f"The official yt-dlp release does not contain {match.group(1)}."),
+    (re.compile(r"Офіційний SHA2-256SUMS не містить файл (.+)\."),
+     lambda match: f"The official SHA2-256SUMS file does not contain {match.group(1)}."),
     (re.compile(r"Репозиторій ImageIO не містить очікуваний FFmpeg: (.+)\."),
      lambda match: f"The ImageIO repository does not contain the expected FFmpeg binary: {match.group(1)}."),
     (re.compile(r"Перевірений файл (.+) не запускається на цій системі\."),
