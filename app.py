@@ -13,8 +13,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -49,7 +50,10 @@ YTDLP_PATH = BIN_DIR / YTDLP_NAME
 FFMPEG_PATH = BIN_DIR / FFMPEG_NAME
 TOOLS_INTEGRITY_PATH = BIN_DIR / "integrity.json"
 YTDLP_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+YTDLP_REPO = "yt-dlp/yt-dlp"
+YTDLP_SHA256SUMS_NAME = "SHA2-256SUMS"
 YTDLP_RELEASE_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+MAX_ASSET_DOWNLOAD_BYTES = 100 * 1024 * 1024
 IMAGEIO_REPO_API = "https://api.github.com/repos/imageio/imageio-binaries"
 IMAGEIO_DOWNLOAD_HOSTS = {"raw.githubusercontent.com"}
 YOUTUBE_THUMBNAIL_HOSTS = {"i.ytimg.com", "img.youtube.com"}
@@ -217,6 +221,53 @@ def latest_ytdlp_asset(asset_name: str) -> tuple[str, int, str]:
     return download_url, size, match.group(1).lower()
 
 
+def fallback_download_urls(asset_name: str) -> tuple[str, str]:
+    """Static release URLs that work when the GitHub REST API is unavailable."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", asset_name):
+        raise RuntimeError("Назва файлу yt-dlp має неочікуваний формат.")
+    base = f"https://github.com/{YTDLP_REPO}/releases/latest/download/"
+    binary = urljoin(base, asset_name)
+    sums = urljoin(base, YTDLP_SHA256SUMS_NAME)
+    for url in (binary, sums):
+        parsed = urlparse(url)
+        if (parsed.scheme != "https" or (parsed.hostname or "").lower() != "github.com"
+                or parsed.username or parsed.password or parsed.port not in (None, 443)):
+            raise RuntimeError("Відхилено завантаження з недозволеного джерела.")
+    return binary, sums
+
+
+def parse_sha256_sums(text: str) -> dict[str, str]:
+    """Read a SHA2-256SUMS file into ``{filename: sha256}``."""
+    digests: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        digest, _, rest = line.partition(" ")
+        # sha256sum marks binary files with a leading "*" before the name.
+        filename = rest.lstrip("*").strip()
+        if not filename or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            continue
+        digests[filename] = digest.lower()
+    return digests
+
+
+def ytdlp_asset_without_api(asset_name: str, allowed_hosts: set[str], progress) -> tuple[str, int | None, str]:
+    """Resolve yt-dlp without the release API: binary plus its SHA2-256SUMS file."""
+    binary_url, sums_url = fallback_download_urls(asset_name)
+    progress("GitHub API недоступний, беру офіційні SHA2-256SUMS…", 0)
+    staged_sums = download_verified_file(
+        sums_url, BIN_DIR / YTDLP_SHA256SUMS_NAME, None, None, None, allowed_hosts,
+        lambda done, _total: progress(f"Завантажую SHA2-256SUMS… {done // 1024} KiB", 0))
+    try:
+        digests = parse_sha256_sums(staged_sums.read_text(encoding="utf-8", errors="utf-8"))
+        if asset_name not in digests:
+            raise RuntimeError(f"Офіційний SHA2-256SUMS не містить файл {asset_name}.")
+        return binary_url, None, digests[asset_name]
+    finally:
+        staged_sums.unlink(missing_ok=True)
+
+
 def latest_ffmpeg_asset(asset_name: str) -> tuple[str, int, str]:
     """Resolve an ImageIO binary through its Git tree, then pin the download to that commit."""
     api_opener = urllib.request.build_opener(_AllowedHTTPSRedirects({"api.github.com"}))
@@ -246,7 +297,7 @@ def latest_ffmpeg_asset(asset_name: str) -> tuple[str, int, str]:
     return url, blob["size"], blob_sha
 
 
-def download_verified_file(url: str, target: Path, expected_size: int, expected_sha256: str | None,
+def download_verified_file(url: str, target: Path, expected_size: int | None, expected_sha256: str | None,
                            expected_git_blob_sha1: str | None,
                            allowed_hosts: set[str], progress) -> Path:
     parsed = urlparse(url)
@@ -257,7 +308,11 @@ def download_verified_file(url: str, target: Path, expected_size: int, expected_
     fd, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".download", dir=target.parent)
     temporary = Path(temporary_name)
     digest = hashlib.sha256()
-    git_blob_digest = hashlib.sha1(f"blob {expected_size}\0".encode("ascii"))
+    # The Git blob SHA1 header covers the byte length, so it only makes sense
+    # when an official size is known.
+    git_blob_digest = (hashlib.sha1(f"blob {expected_size}\0".encode("ascii"))
+                       if expected_size is not None and expected_git_blob_sha1 is not None else None)
+    size_cap = expected_size if expected_size is not None else MAX_ASSET_DOWNLOAD_BYTES
     received = 0
     try:
         with os.fdopen(fd, "wb") as output, opener.open(request, timeout=45) as response:
@@ -265,22 +320,31 @@ def download_verified_file(url: str, target: Path, expected_size: int, expected_
             if final.scheme != "https" or (final.hostname or "").lower() not in allowed_hosts:
                 raise RuntimeError("Фактичне джерело завантаження не пройшло перевірку.")
             content_length = response.headers.get("Content-Length")
-            if content_length and int(content_length) != expected_size:
+            announced = None
+            if content_length:
+                try:
+                    announced = int(content_length)
+                except ValueError:
+                    announced = None
+            if expected_size is not None and announced is not None and announced != expected_size:
                 raise RuntimeError("Розмір відповіді не збігається з офіційними метаданими.")
             while True:
                 chunk = response.read(1024 * 256)
                 if not chunk:
                     break
                 received += len(chunk)
-                if received > expected_size:
+                if received > size_cap:
                     raise RuntimeError("Завантажений файл більший за офіційний розмір.")
                 output.write(chunk)
                 digest.update(chunk)
-                git_blob_digest.update(chunk)
-                progress(received, expected_size)
+                if git_blob_digest is not None:
+                    git_blob_digest.update(chunk)
+                progress(received, expected_size or received)
         sha256_ok = expected_sha256 is None or digest.hexdigest() == expected_sha256
-        blob_ok = expected_git_blob_sha1 is None or git_blob_digest.hexdigest() == expected_git_blob_sha1
-        if received != expected_size or not sha256_ok or not blob_ok:
+        blob_ok = git_blob_digest is None or expected_git_blob_sha1 is None or \
+            git_blob_digest.hexdigest() == expected_git_blob_sha1
+        size_ok = expected_size is None or received == expected_size
+        if not size_ok or not sha256_ok or not blob_ok:
             raise RuntimeError("Контрольна сума або розмір завантаженого файлу не збігаються.")
         if not IS_WINDOWS:
             temporary.chmod(0o755)
@@ -300,22 +364,38 @@ def ensure_tools(progress, force: bool = False) -> None:
         if not force and cached_tool_is_verified(path, label, version_arg):
             continue
         progress(f"Завантажую {label} у resources/bin…", 0)
-        url, size, expected_digest = resolve_asset(asset_name)
+        try:
+            url, size, expected_digest = resolve_asset(asset_name)
+        except (OSError, urllib.error.URLError, RuntimeError):
+            # The release API can be rate-limited (60 req/h without a token) or
+            # unreachable; yt-dlp also publishes a static SHA2-256SUMS file.
+            if digest_kind != "sha256":
+                raise
+            url, size, expected_digest = ytdlp_asset_without_api(asset_name, allowed_hosts, progress)
         sha256 = expected_digest if digest_kind == "sha256" else None
         git_blob_sha1 = expected_digest if digest_kind == "git_blob" else None
         staged = download_verified_file(url, path, size, sha256, git_blob_sha1, allowed_hosts,
-            lambda done, total, name=label: progress(f"Завантажую {name}… {done * 100 // total}%", done * 100 // total))
+                                        _tool_download_progress(progress, label))
         try:
             if not validate_binary(staged, version_arg):
                 raise RuntimeError(f"Перевірений файл {label} не запускається на цій системі.")
             local_size, local_sha256 = file_sha256(staged)
-            if local_size != size:
+            if size is not None and local_size != size:
                 raise RuntimeError(f"Розмір перевіреного файлу {label} змінився перед встановленням.")
             staged.replace(path)
             record_verified_tool(label, local_size, local_sha256, url)
         finally:
             staged.unlink(missing_ok=True)
     progress("Інструменти готові.", 100)
+
+
+def _tool_download_progress(progress, label: str):
+    def report(done: int, total: int | None):
+        if total:
+            return progress(f"Завантажую {label}… {done * 100 // total}%", done * 100 // total)
+        return progress(f"Завантажую {label}… {done // 1024} KiB", 0)
+
+    return report
 
 
 def valid_youtube_url(value: str) -> bool:
