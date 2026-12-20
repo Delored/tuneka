@@ -31,7 +31,7 @@ mkdir -p "$stage/usr/lib/tuneka" \
     "$stage/usr/share/icons/hicolor/scalable/apps" \
     "$stage/usr/share/doc/tuneka"
 
-install -m 0644 "$repo_root/app.py" "$repo_root/ui.py" "$repo_root/i18n.py" "$stage/usr/lib/tuneka/"
+install -m 0644 "$repo_root/app.py" "$repo_root/settings.py" "$repo_root/tools.py" "$repo_root/media.py" "$repo_root/ui.py" "$repo_root/i18n.py" "$stage/usr/lib/tuneka/"
 install -m 0644 "$repo_root/assets/tuneka.png" "$stage/usr/lib/tuneka/assets/"
 install -m 0644 "$repo_root/assets/tuneka-64.png" "$stage/usr/lib/tuneka/assets/"
 install -m 0755 "$repo_root/packaging/debian/tuneka.in" "$stage/usr/bin/tuneka"
